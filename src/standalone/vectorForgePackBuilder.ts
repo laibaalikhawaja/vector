@@ -107,7 +107,6 @@ export function buildVectorForgePackData(params: {
     elapsed_ms: Number(result.elapsedMs.toFixed(1)),
     svg_bytes: result.svgBytes,
     dxf_bytes: primaryDxfBytes,
-    ...(result.regionalAnalysis ? { regional_analysis: result.regionalAnalysis } : {}),
     warnings: result.validation.warnings.map((w) => ({
       id: w.id,
       kind: w.kind,
@@ -234,7 +233,6 @@ export function buildVectorForgePackData(params: {
     vector_engine: telemetry,
     source_diagnostic: result.sourceDiagnostic || null,
     tiling_summary: result.tilingSummary || null,
-    regional_analysis: result.regionalAnalysis || null,
     hollow_text_detected: Boolean(result.hollowTextDetected),
     auto_grid_detected: result.autoGridDetected || null,
     cam_warnings: result.validation.warnings,

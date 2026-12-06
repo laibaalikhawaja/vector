@@ -88,7 +88,7 @@ export function quantizeDominantColors(
   }
 
   let bgColor: [number, number, number] | null = null;
-  if (bestBgBin && borderTotal > 0 && bestBgBin.n / borderTotal >= 0.4) {
+  if (bestBgBin && borderTotal > 0 && bestBgBin.n / borderTotal >= 0.3) {
     bgColor = [
       bestBgBin.sr / bestBgBin.n,
       bestBgBin.sg / bestBgBin.n,
@@ -254,6 +254,79 @@ export function quantizeDominantColors(
   let filtered = merged.filter((c) => c.count >= minClusterSamples);
   if (filtered.length === 0) filtered = [merged[0]];
 
+  // Reject spurious anti-aliased border halo / light transition-fringe clusters that sit between
+  // darker foreground shapes and a bright uniform background without substantial flat interior mass.
+  if (bgColor && filtered.length >= 2) {
+    const clusterStats = filtered.map(() => ({ total: 0, flat: 0 }));
+    for (let y = gradStep * 2; y < height - gradStep * 2; y += stride) {
+      const row = y * width;
+      for (let x = gradStep * 2; x < width - gradStep * 2; x += stride) {
+        const idx = row + x;
+        const p = idx * 3;
+        const r = smoothedRgb[p];
+        const g = smoothedRgb[p + 1];
+        const b = smoothedRgb[p + 2];
+        const dBg = rgbDist(r, g, b, bgColor[0], bgColor[1], bgColor[2]);
+        if (dBg < bgGateDist) continue;
+        let bestC = 0;
+        let bestD = Infinity;
+        for (let ci = 0; ci < filtered.length; ci++) {
+          const d = rgbDist(r, g, b, filtered[ci].r, filtered[ci].g, filtered[ci].b);
+          if (d < bestD) {
+            bestD = d;
+            bestC = ci;
+          }
+        }
+        if (dBg < bestD) continue;
+        clusterStats[bestC].total++;
+        const step2 = gradStep * 2;
+        const nbrs = [
+          (idx - step2) * 3,
+          (idx + step2) * 3,
+          (idx - step2 * width) * 3,
+          (idx + step2 * width) * 3,
+        ];
+        let maxD = 0;
+        for (let k = 0; k < 4; k++) {
+          const np = nbrs[k];
+          const d = Math.max(
+            Math.abs(smoothedRgb[np] - r),
+            Math.abs(smoothedRgb[np + 1] - g),
+            Math.abs(smoothedRgb[np + 2] - b),
+          );
+          if (d > maxD) maxD = d;
+        }
+        if (maxD < 14) clusterStats[bestC].flat++;
+      }
+    }
+    const totalVoronoi = clusterStats.reduce((s, st) => s + st.total, 0);
+    const bgLum = (bgColor[0] + bgColor[1] + bgColor[2]) / 3;
+    const bgChroma =
+      Math.max(bgColor[0], bgColor[1], bgColor[2]) -
+      Math.min(bgColor[0], bgColor[1], bgColor[2]);
+    const hasRichOrDarkCluster = filtered.some((c) => {
+      const lum = (c.r + c.g + c.b) / 3;
+      const ch = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+      return lum < 175 || ch >= 26;
+    });
+    const solidKept = filtered.filter((c, ci) => {
+      const st = clusterStats[ci];
+      const lum = (c.r + c.g + c.b) / 3;
+      const chroma = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+      const dBg = rgbDist(c.r, c.g, c.b, bgColor[0], bgColor[1], bgColor[2]);
+      if (hasRichOrDarkCluster && bgLum >= 200 && bgChroma < 26 && lum >= 198 && chroma < 18 && dBg < 85) {
+        return false;
+      }
+      if (st.total < 8) return true;
+      const flatRatio = st.flat / st.total;
+      const share = totalVoronoi > 0 ? st.total / totalVoronoi : 1;
+      const isLightHalo = bgLum > 220 && dBg < 130 && chroma < 26 && flatRatio < 0.42 && share < 0.16;
+      const isPureFringe = flatRatio < 0.26 && share < 0.13;
+      return !isLightHalo && !isPureFringe;
+    });
+    if (solidKept.length > 0) filtered = solidKept;
+  }
+
   // Sort largest color area first (back-to-front painter order)
   filtered.sort((a, b) => b.count - a.count);
 
@@ -387,6 +460,59 @@ export function buildColorDistanceField(
   }
 
   const closedMask = morphCloseColorMask1px(rawMask, width, height);
+
+  // Despeckle tiny isolated color dots & tiny interior pinholes before Marching Squares
+  const maxFgSpeckArea = Math.min(84, Math.max(6, Math.round(n * 0.000055)));
+  const maxBgPinholeArea = Math.min(180, Math.max(8, Math.round(n * 0.00011)));
+  const maxCaptureArea = Math.max(maxFgSpeckArea, maxBgPinholeArea);
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  const compPixels: number[] = [];
+  for (let start = 0; start < n; start++) {
+    if (visited[start]) continue;
+    const val = closedMask[start];
+    const limitArea = val > 0 ? maxFgSpeckArea : maxBgPinholeArea;
+    visited[start] = 1;
+    let qHead = 0;
+    let qTail = 0;
+    queue[qTail++] = start;
+    let touchesBorder = false;
+    let area = 0;
+    compPixels.length = 0;
+    while (qHead < qTail) {
+      const idx = queue[qHead++];
+      area++;
+      if (area <= maxCaptureArea) compPixels.push(idx);
+      const x = idx % width;
+      const y = (idx - x) / width;
+      if (x === 0 || x === width - 1 || y === 0 || y === height - 1) touchesBorder = true;
+      if (x > 0 && !visited[idx - 1] && closedMask[idx - 1] === val) {
+        visited[idx - 1] = 1;
+        queue[qTail++] = idx - 1;
+      }
+      if (x + 1 < width && !visited[idx + 1] && closedMask[idx + 1] === val) {
+        visited[idx + 1] = 1;
+        queue[qTail++] = idx + 1;
+      }
+      if (y > 0 && !visited[idx - width] && closedMask[idx - width] === val) {
+        visited[idx - width] = 1;
+        queue[qTail++] = idx - width;
+      }
+      if (y + 1 < height && !visited[idx + width] && closedMask[idx + width] === val) {
+        visited[idx + width] = 1;
+        queue[qTail++] = idx + width;
+      }
+    }
+    if (area <= limitArea && (val > 0 || !touchesBorder)) {
+      const targetVal = val > 0 ? 0 : 1;
+      for (let k = 0; k < compPixels.length; k++) {
+        const idx = compPixels[k];
+        closedMask[idx] = targetVal;
+        field[idx] = targetVal > 0 ? Math.max(field[idx], 16.0) : Math.min(field[idx], -16.0);
+      }
+    }
+  }
+
   for (let i = 0; i < n; i++) {
     if (closedMask[i] > 0 && field[i] < 0) {
       field[i] = Math.max(12.0, -field[i]);

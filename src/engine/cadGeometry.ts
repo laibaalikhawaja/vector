@@ -17,6 +17,14 @@ import {
   SymmetryMode,
   TileRepeatConfig,
 } from './types';
+export {
+  normalizeRepeatedShapes,
+  type NormalizeRepeatedShapesOptions,
+  type NormalizeRepeatedShapesResult,
+  type PatternClusterSummary,
+  type PatternReconstructionReport,
+  type PatternRejectedCandidate,
+} from './patternReconstruction';
 
 export const STANDARD_METRIC_DIAMETERS_MM: readonly number[] = [
   1, 1.5, 2, 2.5, 3, 3.2, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10,
@@ -1250,21 +1258,28 @@ export function classifyDashedHiddenChains(
   for (let i = 0; i < cands.length; i++) {
     const a = cands[i];
     let collinearNeighbors = 0;
+    let tightPairDash = false;
     for (let j = 0; j < cands.length; j++) {
       if (i === j) continue;
       const b = cands[j];
       const dot = Math.abs(a.ux * b.ux + a.uy * b.uy);
       if (dot < 0.996) continue; // ~5 deg
+      const lenRatio = Math.min(a.lenMm, b.lenMm) / Math.max(1e-5, Math.max(a.lenMm, b.lenMm));
+      if (lenRatio < 0.55) continue;
       const dx = b.midMm.x - a.midMm.x;
       const dy = b.midMm.y - a.midMm.y;
       const perpMm = Math.abs(-a.uy * dx + a.ux * dy);
       const alongMm = Math.abs(a.ux * dx + a.uy * dy);
       const gapMm = alongMm - (a.lenMm + b.lenMm) * 0.5;
-      if (perpMm <= perpTolMm && gapMm >= 0.12 && alongMm <= Math.max(a.lenMm, b.lenMm) * 4.5) {
+      const maxDash = Math.max(a.lenMm, b.lenMm);
+      if (perpMm <= perpTolMm && gapMm >= 0.12 && gapMm <= maxDash * 2.4 && alongMm <= maxDash * 4.5) {
         collinearNeighbors++;
+        if (a.lenMm <= 10.0 && b.lenMm <= 10.0 && gapMm >= 0.15 && gapMm <= maxDash * 1.6) {
+          tightPairDash = true;
+        }
       }
     }
-    if (collinearNeighbors >= 1) {
+    if (collinearNeighbors >= 2 || (collinearNeighbors === 1 && tightPairDash)) {
       isDashedIdx.add(a.idx);
     }
   }
@@ -3112,7 +3127,7 @@ export function mergeParallelStrokePaths(
       const cand = chains[j];
       if (cand.length < 2) continue;
       const candLen = chainLen(cand);
-      if (candLen > baseLen * 1.35 || candLen < baseLen * 0.45) continue;
+      if (candLen > baseLen * 1.35 || candLen < baseLen * 0.62) continue;
       const b1 = getBbox(cand);
       if (
         b1.maxX + maxGapPx < b0.minX ||
@@ -3126,21 +3141,30 @@ export function mergeParallelStrokePaths(
         const u1x = cand[cand.length - 1].x - cand[0].x;
         const u1y = cand[cand.length - 1].y - cand[0].y;
         const l1 = Math.hypot(u1x, u1y) || 1;
-        if (Math.abs((u0x * u1x + u0y * u1y) / (l0 * l1)) < 0.85) continue;
+        if (Math.abs((u0x * u1x + u0y * u1y) / (l0 * l1)) < 0.93) continue;
       }
       const step = Math.max(1, Math.floor(cand.length / 16));
       let closeCnt = 0;
       let totalCnt = 0;
       let sumD = 0;
+      let sumDSq = 0;
       for (let k = 0; k < cand.length; k += step) {
         const d = closestOnChain(cand[k], base).dist;
         if (d <= maxGapPx) closeCnt++;
         sumD += d;
+        sumDSq += d * d;
         totalCnt++;
       }
       if (totalCnt === 0) continue;
       const meanD = sumD / totalCnt;
-      if (closeCnt / totalCnt >= 0.7 && meanD >= 0.05 && meanD <= maxGapPx) {
+      const variance = Math.max(0, sumDSq / totalCnt - meanD * meanD);
+      const stdD = Math.sqrt(variance);
+      if (
+        closeCnt / totalCnt >= 0.78 &&
+        meanD >= 0.05 &&
+        meanD <= maxGapPx &&
+        stdD <= Math.max(1.0, 0.45 * meanD)
+      ) {
         used[j] = true;
         partners.push(cand);
       }
@@ -3273,6 +3297,29 @@ export interface HollowStrokeDetectionResult {
   meanWallOffsetMm: number;
 }
 
+function computeLoopBboxLocal(pts: Point[]): { minX: number; minY: number; maxX: number; maxY: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function pointToBboxDistSqLocal(
+  p: Point,
+  box: { minX: number; minY: number; maxX: number; maxY: number },
+): number {
+  const dx = p.x < box.minX ? box.minX - p.x : p.x > box.maxX ? p.x - box.maxX : 0;
+  const dy = p.y < box.minY ? box.minY - p.y : p.y > box.maxY ? p.y - box.maxY : 0;
+  return dx * dx + dy * dy;
+}
+
 function measureClosestLoopDist(
   pts: Point[],
   targets: Point[][],
@@ -3281,12 +3328,15 @@ function measureClosestLoopDist(
   if (pts.length === 0 || targets.length === 0) {
     return { meanPx: Infinity, stdPx: Infinity, maxPx: Infinity };
   }
+  const targetBoxes = targets.map(computeLoopBboxLocal);
   const step = Math.max(1, Math.floor(pts.length / sampleCount));
   const dists: number[] = [];
   for (let i = 0; i < pts.length; i += step) {
     const p = pts[i];
     let best = Infinity;
-    for (const target of targets) {
+    for (let ti = 0; ti < targets.length; ti++) {
+      if (pointToBboxDistSqLocal(p, targetBoxes[ti]) >= best) continue;
+      const target = targets[ti];
       for (let k = 0; k < target.length; k++) {
         const a = target[k];
         const b = target[(k + 1) % target.length];
@@ -3318,6 +3368,9 @@ function closestPointOnTargetsLocal(p: Point, targets: Point[][]): Point {
   let bestDSq = Infinity;
   let bestPt = p;
   for (const target of targets) {
+    if (targets.length > 1 && pointToBboxDistSqLocal(p, computeLoopBboxLocal(target)) >= bestDSq) {
+      continue;
+    }
     for (let k = 0; k < target.length; k++) {
       const a = target[k];
       const b = target[(k + 1) % target.length];
@@ -3374,6 +3427,12 @@ export function detectHollowOutlinedStrokes(
   const hollowRootSet = new Set<number>();
   const suppressedIndices = new Set<number>();
   const collapsedMidlines = new Map<number, Point[]>();
+  const pendingMidlines: Array<{
+    idx: number;
+    outerPts: Point[];
+    targetList: Point[][];
+    clampMaxPx?: number;
+  }> = [];
   const matchedOffsetsMm: number[] = [];
   let nonCircularMatchedCount = 0;
   let leafHollowMatches = 0;
@@ -3384,7 +3443,7 @@ export function detectHollowOutlinedStrokes(
     const cList = childrenOf[i];
     if (cList.length === 0 || cList.length > 4) return false;
 
-    // Pattern B: Tightly nested triple shell (0 -> 1 -> 2 where c2 has no children and off12 <= 2.2mm)
+    // Pattern B: Tightly nested concentric double-wall shell (0 -> 1 -> 2 where c2 has no children and off12 <= 2.2mm)
     if (cList.length === 1 && childrenOf[cList[0]].length === 1) {
       const c1 = cList[0];
       const c2 = childrenOf[c1][0];
@@ -3407,14 +3466,11 @@ export function detectHollowOutlinedStrokes(
             matchedOffsetsMm.push(off01Mm);
             nonCircularMatchedCount++;
             leafHollowMatches++;
-            const targetLoop = loops[c2].pts;
-            collapsedMidlines.set(
-              i,
-              outer.pts.map((p) => {
-                const hit = closestPointOnTargetsLocal(p, [targetLoop]);
-                return { x: (p.x + hit.x) * 0.5, y: (p.y + hit.y) * 0.5 };
-              }),
-            );
+            pendingMidlines.push({
+              idx: i,
+              outerPts: outer.pts,
+              targetList: [loops[c2].pts],
+            });
             const stack = [...cList];
             while (stack.length > 0) {
               const idx = stack.pop()!;
@@ -3427,13 +3483,13 @@ export function detectHollowOutlinedStrokes(
       }
     }
 
-    // Pattern A: Hollow stroke outer boundary enclosing 1..4 leaf cavities, or single inner cavity with <=4 nested counter rings/islands
+    // Pattern A: Hollow stroke outer boundary enclosing 1..4 leaf cavities, or single inner cavity with <=4 nested islands/faces
     const allLeaf = cList.every((cIdx) => childrenOf[cIdx].length === 0);
     const singleNestedWireframe =
       cList.length === 1 &&
       childrenOf[cList[0]].length >= 1 &&
       childrenOf[cList[0]].length <= 4 &&
-      childrenOf[cList[0]].every((sub) => childrenOf[sub].length <= 2);
+      childrenOf[cList[0]].every((sub) => childrenOf[sub].length <= 1);
     if (!allLeaf && !singleNestedWireframe) return false;
 
     const childAreaSum = cList.reduce((sum, cIdx) => sum + loops[cIdx].area, 0);
@@ -3477,27 +3533,19 @@ export function detectHollowOutlinedStrokes(
     matchedOffsetsMm.push(meanMm);
 
     if (cList.length === 1) {
-      const innerPts = loops[cList[0]].pts;
-      collapsedMidlines.set(
-        i,
-        outer.pts.map((p) => {
-          const hit = closestPointOnTargetsLocal(p, [innerPts]);
-          return { x: (p.x + hit.x) * 0.5, y: (p.y + hit.y) * 0.5 };
-        }),
-      );
+      pendingMidlines.push({
+        idx: i,
+        outerPts: outer.pts,
+        targetList: [loops[cList[0]].pts],
+      });
       suppressedIndices.add(cList[0]);
     } else {
-      collapsedMidlines.set(
-        i,
-        outer.pts.map((p) => {
-          const hit = closestPointOnTargetsLocal(p, childPtsList);
-          const dist = Math.hypot(hit.x - p.x, hit.y - p.y);
-          if (dist <= (HOLLOW_WALL_MAX_OFFSET_MM / Math.max(1e-5, scaleMm)) * 1.4) {
-            return { x: (p.x + hit.x) * 0.5, y: (p.y + hit.y) * 0.5 };
-          }
-          return p;
-        }),
-      );
+      pendingMidlines.push({
+        idx: i,
+        outerPts: outer.pts,
+        targetList: childPtsList,
+        clampMaxPx: (HOLLOW_WALL_MAX_OFFSET_MM / Math.max(1e-5, scaleMm)) * 1.4,
+      });
       for (const cIdx of cList) {
         suppressedIndices.add(cIdx);
       }
@@ -3527,7 +3575,7 @@ export function detectHollowOutlinedStrokes(
       leafHollowMatches >= 1 &&
       (nonCircularMatchedCount >= 1 || outerCount >= 2));
 
-  // Pass 2: When hollow outlined typography is confirmed, also collapse nested depth-2 hollow frames (e.g. cube faces or counter walls)
+  // Pass 2: When hollow outlined typography is confirmed, also collapse nested depth-2 hollow frames (e.g. cube faces)
   if (isHollowOutlined) {
     for (let i = 0; i < loops.length; i++) {
       if (depthOf[i] !== 2) continue;
@@ -3538,6 +3586,20 @@ export function detectHollowOutlinedStrokes(
       if (ancestor >= 0 && hollowRootSet.has(ancestor)) {
         tryMatchHollowBand(i);
       }
+    }
+
+    for (const job of pendingMidlines) {
+      collapsedMidlines.set(
+        job.idx,
+        job.outerPts.map((p) => {
+          const hit = closestPointOnTargetsLocal(p, job.targetList);
+          if (job.clampMaxPx !== undefined) {
+            const dist = Math.hypot(hit.x - p.x, hit.y - p.y);
+            if (dist > job.clampMaxPx) return p;
+          }
+          return { x: (p.x + hit.x) * 0.5, y: (p.y + hit.y) * 0.5 };
+        }),
+      );
     }
   }
 
@@ -3550,7 +3612,7 @@ export function detectHollowOutlinedStrokes(
     isHollowOutlined,
     hollowOuterIndices: isHollowOutlined ? hollowOuterIndices : [],
     suppressedIndices: isHollowOutlined ? suppressedIndices : new Set<number>(),
-    collapsedMidlines: isHollowOutlined ? collapsedMidlines : new Map<number, Point[]>(),
+    collapsedMidlines,
     meanWallOffsetMm: isHollowOutlined ? meanWallOffsetMm : 0,
   };
 }
@@ -3564,10 +3626,10 @@ export interface TextRowLoopBbox {
 }
 
 /**
- * Horizontal & Baseline-Aligned Text Row Protection:
- * Detects rows of >= 3 aligned compact character bounding boxes sharing
- * similar height and linear baseline (including angled rows, large >=500mm titles,
- * and adjacent punctuation/dots) so text glyphs are never discarded by area/micro-feature filters.
+ * Horizontal Text Row Protection:
+ * Detects rows of >= 3 horizontally aligned compact character bounding boxes sharing
+ * similar height and vertical baseline/centerline so sub-text glyphs (e.g. "3D PRINTING",
+ * "0701098494", "GRANITE") are never discarded by area/micro-feature filters.
  */
 export function detectHorizontalTextRowIndices(
   loops: TextRowLoopBbox[],
@@ -3577,9 +3639,9 @@ export function detectHorizontalTextRowIndices(
   const protectedOuter = new Set<number>();
   if (loops.length < 3 || scaleMm <= 0) return protectedOuter;
 
-  const minGlyphHPx = Math.max(4.0 * upscaleFactor, 0.55 / Math.max(1e-5, scaleMm));
-  const maxGlyphHMm = 140.0;
-  const maxGlyphWMm = 180.0;
+  const minGlyphHPx = Math.max(5.5 * upscaleFactor, 0.7 / Math.max(1e-5, scaleMm));
+  const maxGlyphHMm = 45.0;
+  const maxGlyphWMm = 45.0;
 
   interface Cand {
     idx: number;
@@ -3594,7 +3656,6 @@ export function detectHorizontalTextRowIndices(
   }
 
   const cands: Cand[] = [];
-  const tinyCands: Cand[] = [];
   for (let i = 0; i < loops.length; i++) {
     const l = loops[i];
     if (!l.isOuter) continue;
@@ -3602,9 +3663,10 @@ export function detectHorizontalTextRowIndices(
     const h = l.maxY - l.minY;
     const hMm = h * scaleMm;
     const wMm = w * scaleMm;
-    if (hMm > maxGlyphHMm || wMm > maxGlyphWMm) continue;
+    if (h < minGlyphHPx || hMm > maxGlyphHMm || wMm > maxGlyphWMm) continue;
     const aspect = w / Math.max(1e-5, h);
-    const entry: Cand = {
+    if (aspect < 0.08 || aspect > 2.8) continue;
+    cands.push({
       idx: i,
       minX: l.minX,
       maxX: l.maxX,
@@ -3614,13 +3676,7 @@ export function detectHorizontalTextRowIndices(
       h,
       cx: 0.5 * (l.minX + l.maxX),
       cy: 0.5 * (l.minY + l.maxY),
-    };
-    if (h < minGlyphHPx || (aspect > 2.8 && h < minGlyphHPx * 2.2)) {
-      tinyCands.push(entry);
-      continue;
-    }
-    if (aspect < 0.08 || aspect > 2.8) continue;
-    cands.push(entry);
+    });
   }
 
   if (cands.length < 3) return protectedOuter;
@@ -3631,13 +3687,9 @@ export function detectHorizontalTextRowIndices(
     const hMin = Math.min(a.h, b.h);
     const hMax = Math.max(a.h, b.h);
     if (hMax / Math.max(1e-5, hMin) > 1.85) return false;
-    const dx = Math.abs(a.cx - b.cx);
-    const slopeAllowance = dx * 0.45;
     const cyDiff = Math.abs(a.cy - b.cy);
     const baseDiff = Math.abs(a.maxY - b.maxY);
-    if (cyDiff > Math.max(hMax * 0.55, slopeAllowance + hMax * 0.3) && baseDiff > Math.max(hMax * 0.35, slopeAllowance + hMax * 0.2)) {
-      return false;
-    }
+    if (cyDiff > hMax * 0.55 && baseDiff > hMax * 0.35) return false;
     return true;
   };
 
@@ -3665,34 +3717,8 @@ export function detectHorizontalTextRowIndices(
       }
     }
     if (cluster.length >= 3) {
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minY = Infinity;
-      let maxY = -Infinity;
-      let hSum = 0;
       for (const c of cluster) {
         protectedOuter.add(c.idx);
-        if (c.minX < minX) minX = c.minX;
-        if (c.maxX > maxX) maxX = c.maxX;
-        if (c.minY < minY) minY = c.minY;
-        if (c.maxY > maxY) maxY = c.maxY;
-        hSum += c.h;
-      }
-      const meanH = hSum / cluster.length;
-      // Protect hyphens, dots, 'i'/'j' accents sitting directly within this text row corridor
-      for (const t of tinyCands) {
-        const tAspect = t.w / Math.max(1, t.h);
-        if (
-          t.w <= meanH * 1.0 &&
-          t.h <= meanH * 0.9 &&
-          tAspect <= 5.5 &&
-          t.cx >= minX - meanH * 1.2 &&
-          t.cx <= maxX + meanH * 1.2 &&
-          t.cy >= minY - meanH * 0.45 &&
-          t.cy <= maxY + meanH * 0.3
-        ) {
-          protectedOuter.add(t.idx);
-        }
       }
     }
   }
@@ -3817,7 +3843,8 @@ export function simplifySmallGlyphEps(
   const areaMm2 = area * scaleMm * scaleMm;
   const maxDimMm = Math.max(maxX - minX, maxY - minY) * scaleMm;
   if (areaMm2 < 16.0 || maxDimMm < 6.0) {
-    return Math.max(baseEpsPx, 0.14 / Math.max(1e-5, scaleMm));
+    const gentleMmTolPx = 0.065 / Math.max(1e-5, scaleMm);
+    return Math.min(Math.max(baseEpsPx, gentleMmTolPx), Math.max(baseEpsPx * 1.35, 1.35));
   }
   return baseEpsPx;
 }
@@ -3944,363 +3971,7 @@ export function collapseLineArtDoubleWallLoops(
   return { suppressedIndices, collapsedMidlines };
 }
 
-export interface NormalizeRepeatedShapesOptions {
-  upscaleFactor?: number;
-  maxRmsPx?: number;
-  maxHausdorffPx?: number;
-}
 
-export interface NormalizeRepeatedShapesResult {
-  polys: Point[][];
-  clusterCount: number;
-  replacedCount: number;
-}
-
-function resampleClosedPolygonUniform(pts: Point[], count = 64): Point[] {
-  const n = pts.length;
-  if (n === 0) return [];
-  if (n === 1) return Array.from({ length: count }, () => ({ x: pts[0].x, y: pts[0].y }));
-  const cum = new Float64Array(n + 1);
-  for (let i = 0; i < n; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % n];
-    cum[i + 1] = cum[i] + Math.hypot(b.x - a.x, b.y - a.y);
-  }
-  const total = cum[n];
-  if (total < 1e-6) return Array.from({ length: count }, () => ({ x: pts[0].x, y: pts[0].y }));
-  const out: Point[] = [];
-  let seg = 0;
-  for (let k = 0; k < count; k++) {
-    const target = (k / count) * total;
-    while (seg + 1 < n && cum[seg + 1] < target) seg++;
-    const segLen = Math.max(1e-8, cum[seg + 1] - cum[seg]);
-    const t = Math.max(0, Math.min(1, (target - cum[seg]) / segLen));
-    const a = pts[seg];
-    const b = pts[(seg + 1) % n];
-    out.push({ x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) });
-  }
-  return out;
-}
-
-function measureSymmetricPolyError(
-  aSamples: Point[],
-  aPoly: Point[],
-  bSamples: Point[],
-  bPoly: Point[],
-): { rms: number; max: number } {
-  let sumSq = 0;
-  let maxD = 0;
-  const total = aSamples.length + bSamples.length;
-  for (const p of aSamples) {
-    let bestSq = Infinity;
-    for (let i = 0; i < bPoly.length; i++) {
-      const dSq = pointToSegmentDistSqLocal(p, bPoly[i], bPoly[(i + 1) % bPoly.length]);
-      if (dSq < bestSq) bestSq = dSq;
-    }
-    sumSq += bestSq;
-    const d = Math.sqrt(bestSq);
-    if (d > maxD) maxD = d;
-  }
-  for (const p of bSamples) {
-    let bestSq = Infinity;
-    for (let i = 0; i < aPoly.length; i++) {
-      const dSq = pointToSegmentDistSqLocal(p, aPoly[i], aPoly[(i + 1) % aPoly.length]);
-      if (dSq < bestSq) bestSq = dSq;
-    }
-    sumSq += bestSq;
-    const d = Math.sqrt(bestSq);
-    if (d > maxD) maxD = d;
-  }
-  return {
-    rms: Math.sqrt(sumSq / Math.max(1, total)),
-    max: maxD,
-  };
-}
-
-/**
- * Guarded Repeated-Shape Normalization:
- * Clusters closed pattern polygons that match under rigid 2D translation + continuous rotation
- * with verified uniform scale, area/compactness agreement, and tight RMS/Hausdorff contour error.
- * Never forces replacements on mismatched geometry.
- */
-export function normalizeRepeatedShapes(
-  polys: Point[][],
-  options: NormalizeRepeatedShapesOptions = {},
-): NormalizeRepeatedShapesResult {
-  const out = polys.map((pts) => pts.map((p) => ({ x: p.x, y: p.y })));
-  if (out.length < 2) {
-    return { polys: out, clusterCount: 0, replacedCount: 0 };
-  }
-
-  const upscaleFactor = options.upscaleFactor ?? 1.0;
-  const SAMPLE_N = 64;
-
-  interface ShapeDescriptor {
-    idx: number;
-    pts: Point[];
-    samples: Point[];
-    centered: Point[];
-    cx: number;
-    cy: number;
-    area: number;
-    signedArea: number;
-    perim: number;
-    compactness: number;
-    charRad: number;
-    lenMajor: number;
-    lenMinor: number;
-  }
-
-  const descs: Array<ShapeDescriptor | null> = out.map((pts, idx) => {
-    if (pts.length < 3) return null;
-    const signedArea = signedPolygonArea(pts);
-    const area = Math.abs(signedArea);
-    let perim = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % pts.length];
-      perim += Math.hypot(b.x - a.x, b.y - a.y);
-    }
-    if (area < 4 || perim < 6) return null;
-
-    const samples = resampleClosedPolygonUniform(pts, SAMPLE_N);
-    let cx = 0;
-    let cy = 0;
-    for (const p of samples) {
-      cx += p.x;
-      cy += p.y;
-    }
-    cx /= SAMPLE_N;
-    cy /= SAMPLE_N;
-
-    const centered = samples.map((p) => ({ x: p.x - cx, y: p.y - cy }));
-    let cxx = 0;
-    let cyy = 0;
-    let cxy = 0;
-    for (const p of centered) {
-      cxx += p.x * p.x;
-      cyy += p.y * p.y;
-      cxy += p.x * p.y;
-    }
-    const ang = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
-    const ux = Math.cos(ang);
-    const uy = Math.sin(ang);
-    const vx = -uy;
-    const vy = ux;
-    let minU = Infinity;
-    let maxU = -Infinity;
-    let minV = Infinity;
-    let maxV = -Infinity;
-    for (const p of centered) {
-      const u = p.x * ux + p.y * uy;
-      const v = p.x * vx + p.y * vy;
-      if (u < minU) minU = u;
-      if (u > maxU) maxU = u;
-      if (v < minV) minV = v;
-      if (v > maxV) maxV = v;
-    }
-    const eU = maxU - minU;
-    const eV = maxV - minV;
-
-    return {
-      idx,
-      pts,
-      samples,
-      centered,
-      cx,
-      cy,
-      area,
-      signedArea,
-      perim,
-      compactness: (4 * Math.PI * area) / Math.max(1e-6, perim * perim),
-      charRad: Math.sqrt(area / Math.PI),
-      lenMajor: Math.max(eU, eV),
-      lenMinor: Math.min(eU, eV),
-    };
-  });
-
-  const findBestRigidAlignment = (
-    src: ShapeDescriptor,
-    ref: ShapeDescriptor,
-  ): { cosA: number; sinA: number; dx: number; dy: number; rms: number; max: number } | null => {
-    const areaRatio = Math.min(src.area, ref.area) / Math.max(src.area, ref.area);
-    const perimRatio = Math.min(src.perim, ref.perim) / Math.max(src.perim, ref.perim);
-    const majorRatio = Math.min(src.lenMajor, ref.lenMajor) / Math.max(src.lenMajor, ref.lenMajor);
-    const minorRatio = Math.min(src.lenMinor, ref.lenMinor) / Math.max(src.lenMinor, ref.lenMinor);
-    if (
-      areaRatio < 0.88 ||
-      perimRatio < 0.9 ||
-      majorRatio < 0.9 ||
-      minorRatio < 0.9 ||
-      Math.abs(src.compactness - ref.compactness) > 0.08
-    ) {
-      return null;
-    }
-
-    const srcSameSign =
-      (src.signedArea >= 0 && ref.signedArea >= 0) || (src.signedArea < 0 && ref.signedArea < 0);
-    const srcCentered = srcSameSign ? src.centered : [...src.centered].reverse();
-
-    let bestScore = Infinity;
-    let bestCos = 1;
-    let bestSin = 0;
-
-    // 2D Procrustes closed-form rotation across cyclic shifts
-    for (let shift = 0; shift < SAMPLE_N; shift += 2) {
-      let a = 0;
-      let b = 0;
-      for (let k = 0; k < SAMPLE_N; k++) {
-        const p = srcCentered[(k + shift) % SAMPLE_N];
-        const q = ref.centered[k];
-        a += p.x * q.x + p.y * q.y;
-        b += p.x * q.y - p.y * q.x;
-      }
-      const norm = Math.hypot(a, b);
-      if (norm < 1e-8) continue;
-      const cosA = a / norm;
-      const sinA = b / norm;
-      let errSum = 0;
-      for (let k = 0; k < SAMPLE_N; k += 2) {
-        const p = srcCentered[(k + shift) % SAMPLE_N];
-        const q = ref.centered[k];
-        const rx = cosA * p.x - sinA * p.y - q.x;
-        const ry = sinA * p.x + cosA * p.y - q.y;
-        errSum += rx * rx + ry * ry;
-      }
-      if (errSum < bestScore) {
-        bestScore = errSum;
-        bestCos = cosA;
-        bestSin = sinA;
-      }
-    }
-
-    // Refine at +1/-1 neighbor shifts around best coarse match
-    const refRmsLim = options.maxRmsPx ?? Math.max(1.8 * upscaleFactor, ref.charRad * 0.055);
-    const refMaxLim = options.maxHausdorffPx ?? Math.max(3.2 * upscaleFactor, ref.charRad * 0.12);
-
-    const alignedSamples = src.samples.map((p) => {
-      const x0 = p.x - src.cx;
-      const y0 = p.y - src.cy;
-      return {
-        x: bestCos * x0 - bestSin * y0 + ref.cx,
-        y: bestSin * x0 + bestCos * y0 + ref.cy,
-      };
-    });
-    const alignedPts = src.pts.map((p) => {
-      const x0 = p.x - src.cx;
-      const y0 = p.y - src.cy;
-      return {
-        x: bestCos * x0 - bestSin * y0 + ref.cx,
-        y: bestSin * x0 + bestCos * y0 + ref.cy,
-      };
-    });
-
-    const err = measureSymmetricPolyError(alignedSamples, alignedPts, ref.samples, ref.pts);
-    if (err.rms > refRmsLim || err.max > refMaxLim) {
-      return null;
-    }
-
-    // Return inverse rigid transform mapping ref -> src (since alignment above mapped src -> ref by R)
-    // R^T has cos = bestCos, sin = -bestSin
-    return {
-      cosA: bestCos,
-      sinA: -bestSin,
-      dx: src.cx,
-      dy: src.cy,
-      rms: err.rms,
-      max: err.max,
-    };
-  };
-
-  const assigned = new Array<boolean>(out.length).fill(false);
-  let clusterCount = 0;
-  let replacedCount = 0;
-
-  for (let i = 0; i < descs.length; i++) {
-    const seed = descs[i];
-    if (!seed || assigned[i]) continue;
-
-    const cluster: Array<{
-      desc: ShapeDescriptor;
-      cosToMember: number;
-      sinToMember: number;
-    }> = [{ desc: seed, cosToMember: 1, sinToMember: 0 }];
-
-    for (let j = i + 1; j < descs.length; j++) {
-      const cand = descs[j];
-      if (!cand || assigned[j]) continue;
-      const hit = findBestRigidAlignment(cand, seed);
-      if (hit) {
-        cluster.push({ desc: cand, cosToMember: hit.cosA, sinToMember: hit.sinA });
-      }
-    }
-
-    if (cluster.length < 2) continue;
-
-    // Canonical template: choose member with minimal vertex count (cleanest simplified CAD corners) and smallest error
-    let bestRep = cluster[0];
-    for (const m of cluster) {
-      if (
-        m.desc.pts.length < bestRep.desc.pts.length ||
-        (m.desc.pts.length === bestRep.desc.pts.length && m.desc.idx < bestRep.desc.idx)
-      ) {
-        bestRep = m;
-      }
-    }
-
-    clusterCount++;
-    for (const m of cluster) assigned[m.desc.idx] = true;
-
-    const repPts = bestRep.desc.pts;
-    const repSamples = bestRep.desc.samples;
-    const repCx = bestRep.desc.cx;
-    const repCy = bestRep.desc.cy;
-
-    // Transform canonical representative onto every verified member and double-check residual before committing
-    for (const m of cluster) {
-      if (m.desc.idx === bestRep.desc.idx) continue;
-      const cand = m.desc;
-      // Rotate from bestRep -> seed -> cand: R(seed->cand) * R(rep->seed)
-      // Since seed->bestRep is bestRep.cosToMember / bestRep.sinToMember, rep->seed is its transpose
-      const c1 = bestRep.cosToMember;
-      const s1 = -bestRep.sinToMember;
-      const c2 = m.cosToMember;
-      const s2 = m.sinToMember;
-      const cosNet = c2 * c1 - s2 * s1;
-      const sinNet = s2 * c1 + c2 * s1;
-
-      let mapped = repPts.map((p) => {
-        const x0 = p.x - repCx;
-        const y0 = p.y - repCy;
-        return {
-          x: cosNet * x0 - sinNet * y0 + cand.cx,
-          y: sinNet * x0 + cosNet * y0 + cand.cy,
-        };
-      });
-      if (Math.abs(cand.signedArea) > 1e-6) {
-        mapped = ensureWindingOrder(mapped, cand.signedArea < 0 ? 'ccw' : 'cw');
-      }
-      const mappedSamples = repSamples.map((p) => {
-        const x0 = p.x - repCx;
-        const y0 = p.y - repCy;
-        return {
-          x: cosNet * x0 - sinNet * y0 + cand.cx,
-          y: sinNet * x0 + cosNet * y0 + cand.cy,
-        };
-      });
-
-      const verifyRmsLim = options.maxRmsPx ?? Math.max(1.8 * upscaleFactor, cand.charRad * 0.055);
-      const verifyMaxLim = options.maxHausdorffPx ?? Math.max(3.2 * upscaleFactor, cand.charRad * 0.12);
-      const checkErr = measureSymmetricPolyError(mappedSamples, mapped, cand.samples, cand.pts);
-      if (checkErr.rms <= verifyRmsLim && checkErr.max <= verifyMaxLim) {
-        out[cand.idx] = mapped;
-        replacedCount++;
-      }
-    }
-  }
-
-  return { polys: out, clusterCount, replacedCount };
-}
 
 
 

@@ -16,6 +16,7 @@ import {
   mergeCollinearSegments,
   mergeParallelStrokePaths,
   normalizeRepeatedShapes,
+  type PatternReconstructionReport,
   pruneSkeletonSpurs,
   removeSelfIntersections,
   simplifySmallGlyphEps,
@@ -26,6 +27,7 @@ import {
   snapSharpApexIntersections,
   weldCornerVertices,
 } from './cadGeometry';
+import { detectTextRegionsAndFontMatches } from './textFontMatcher';
 import { validateCamManufacturabilityFromDocument } from './camValidator';
 import {
   buildColorDistanceField,
@@ -49,7 +51,6 @@ import {
   buildVectorDocument,
   CircleEntity,
   CompoundPathEntity,
-  computePrimitiveBoundsMm,
   ContourEntity,
   ContourSegment,
   contourSegmentsToSvgD,
@@ -58,12 +59,10 @@ import {
   deduplicateCenterlineEntities,
   GeometryEntity,
   PrimitiveGeometryEntity,
-  resolveWorldPrimitives,
   serializeVectorDocumentToSvg,
   VectorDocument,
 } from './vectorDocument';
 import { vectorizeTiledNative } from './tiledVectorizer';
-import { analyzeAndReconstructRegions, RegionalAnalysisSummary } from './regionAnalyzer';
 import {
   APEX_MAX_ANGLE_DEG,
   APEX_MERGE_DIST_MM,
@@ -88,7 +87,6 @@ import {
   SymmetryMode,
   VectorizeOptions,
 } from './types';
-import type { GeometryRelationship } from './vectorDocument';
 
 export {
   APEX_MAX_ANGLE_DEG,
@@ -1022,6 +1020,7 @@ export function enforceSlotArcTangency(
   pEnd: Point,
   r: number,
   arcLen?: number,
+  arcRawPts?: Point[],
 ): { pStart: Point; pEnd: Point; rTan: number } {
   if (inSeg && inSeg.length >= 2 && outSeg && outSeg.length >= 2) {
     const pIn0 = inSeg[inSeg.length - 2];
@@ -1045,13 +1044,30 @@ export function enforceSlotArcTangency(
         const signedGap = (pOut0.x - pIn1.x) * nx + (pOut0.y - pIn1.y) * ny;
         const wallGap = Math.abs(signedGap);
         const halfGap = wallGap * 0.5;
+        let maxFwdFromIn1 = halfGap;
+        if (arcRawPts && arcRawPts.length >= 3) {
+          maxFwdFromIn1 = -Infinity;
+          for (const p of arcRawPts) {
+            const proj = (p.x - pIn1.x) * ux1 + (p.y - pIn1.y) * uy1;
+            if (proj > maxFwdFromIn1) maxFwdFromIn1 = proj;
+          }
+        }
+        const tMean = ((pOut0.x - pIn1.x) * ux1 + (pOut0.y - pIn1.y) * uy1) * 0.5;
+        const observedCapBulge = maxFwdFromIn1 - tMean;
+        const isTrueSemicircleBulge =
+          !arcRawPts || arcRawPts.length < 3 || observedCapBulge >= halfGap * 0.72;
         const isSlotSemicircle =
           wallGap > 4 &&
           Math.abs(r - halfGap) <= wallGap * 0.35 &&
-          (arcLen === undefined || arcLen <= 1.25 * Math.PI * r);
+          (arcLen === undefined || arcLen <= 1.25 * Math.PI * r) &&
+          isTrueSemicircleBulge;
         if (isSlotSemicircle) {
           const rTan = halfGap;
-          const tProj = ((pOut0.x - pIn1.x) * ux1 + (pOut0.y - pIn1.y) * uy1) * 0.5;
+          // Anchor base so semicircle apex (tProj + rTan) never over-extends past the observed raster tip
+          const tProj =
+            arcRawPts && arcRawPts.length >= 3
+              ? Math.max(tMean - 1.5, Math.min(tMean, maxFwdFromIn1 - rTan))
+              : tMean;
           const newStart: Point = { x: pIn1.x + tProj * ux1, y: pIn1.y + tProj * uy1 };
           const signN = signedGap >= 0 ? 1 : -1;
           const newEnd: Point = {
@@ -1270,10 +1286,20 @@ function fitCubicBezierSingle(
 
   const chord = Math.hypot(p3.x - p0.x, p3.y - p0.y);
   const eps = 1e-6 * chord;
-  if (alpha1 < eps || alpha2 < eps || alpha1 > chord * 1.4 || alpha2 > chord * 1.4) {
+  if (alpha1 < eps || alpha2 < eps) {
     const fallback = chord / 3;
     alpha1 = fallback;
     alpha2 = fallback;
+  } else if (alpha1 > chord * 1.35 || alpha2 > chord * 1.35) {
+    if (alpha1 <= chord * 2.0 && alpha2 <= chord * 2.0) {
+      const clampScale = (chord * 1.1) / Math.max(alpha1, alpha2);
+      alpha1 = Math.max(chord * 0.12, alpha1 * clampScale);
+      alpha2 = Math.max(chord * 0.12, alpha2 * clampScale);
+    } else {
+      const fallback = chord / 3;
+      alpha1 = fallback;
+      alpha2 = fallback;
+    }
   }
 
   let cp1 = { x: p0.x + tHat1.x * alpha1, y: p0.y + tHat1.y * alpha1 };
@@ -1402,63 +1428,6 @@ function fittedCurveOpsToContourSegments(
   return segs;
 }
 
-function circleFitConfidence(fit: { r: number; rmsError: number }): number {
-  const ratio = fit.rmsError / Math.max(1, fit.r);
-  return Number(Math.max(0.5, Math.min(0.995, 1 - ratio * 2)).toFixed(3));
-}
-
-function enrichPrimitiveEntityMetadata(
-  ent: PrimitiveGeometryEntity,
-  scaleMm: number,
-): PrimitiveGeometryEntity {
-  const b = computePrimitiveBoundsMm(ent);
-  const safeScale = Math.max(1e-6, scaleMm);
-  const wMm = Math.max(0, b.maxX - b.minX);
-  const hMm = Math.max(0, b.maxY - b.minY);
-  const sourceRegion = ent.sourceRegion ?? {
-    xPx: Math.max(0, Math.round(b.minX / safeScale)),
-    yPx: Math.max(0, Math.round(b.minY / safeScale)),
-    wPx: Math.max(1, Math.round(wMm / safeScale)),
-    hPx: Math.max(1, Math.round(hMm / safeScale)),
-    xMm: Number(b.minX.toFixed(3)),
-    yMm: Number(b.minY.toFixed(3)),
-    wMm: Number(wMm.toFixed(3)),
-    hMm: Number(hMm.toFixed(3)),
-  };
-
-  let confidence = ent.confidence;
-  if (confidence === undefined) {
-    if (ent.kind === 'circle') {
-      confidence = 0.96;
-    } else if (ent.kind === 'contour') {
-      const hasCurves = ent.segments.some(
-        (s) => s.kind === 'circular_arc' || s.kind === 'cubic_bezier' || s.kind === 'quadratic_bezier',
-      );
-      confidence = ent.closed ? (hasCurves ? 0.94 : 0.92) : 0.9;
-    } else if (ent.kind === 'compound_path' || ent.kind === 'glyph') {
-      confidence = 0.92;
-    } else {
-      confidence = 0.91;
-    }
-  }
-
-  if (ent.kind === 'compound_path' || ent.kind === 'glyph') {
-    return {
-      ...ent,
-      confidence,
-      sourceRegion,
-      subpaths: ent.subpaths.map(
-        (sp) => enrichPrimitiveEntityMetadata(sp, scaleMm) as ContourEntity,
-      ),
-    };
-  }
-  return {
-    ...ent,
-    confidence,
-    sourceRegion,
-  };
-}
-
 function buildCanonicalContourEntity(params: {
   id: string;
   segments: ContourSegment[];
@@ -1469,7 +1438,6 @@ function buildCanonicalContourEntity(params: {
   dashed?: boolean;
   fill?: string;
   stroke?: string;
-  confidence?: number;
 }): ContourEntity | null {
   if (params.segments.length === 0) return null;
   const opType =
@@ -1494,7 +1462,6 @@ function buildCanonicalContourEntity(params: {
     closed: params.closed,
     segments: params.segments,
     winding: params.winding,
-    ...(params.confidence !== undefined ? { confidence: params.confidence } : {}),
     semantic: {
       role,
       ...(params.isTypography ? { isTypography: true } : {}),
@@ -1688,12 +1655,11 @@ function fitCadNonArcSpan(
         dpVertCount <= corners.length + (closed ? 2 : 3) &&
         maxTurn >= 30 &&
         minTurn >= 24) ||
-      (closed &&
-        dpVertCount >= 3 &&
-        dpVertCount <= 12 &&
+      (dpVertCount >= 3 &&
+        dpVertCount <= 22 &&
         polyErr <= Math.max(2.6, 1.15 * upscaleFactor) &&
         maxTurn >= 45 &&
-        minTurn >= 28);
+        minTurn >= 25);
     if (polyErr <= Math.max(4.4, 1.45 * upscaleFactor) && isMechanicalPolygon) {
       const welded = weldCornerVertices(
         snappedPoly,
@@ -1844,7 +1810,45 @@ function fitCadNonArcSpan(
     if (maxD <= straightTol) {
       ops.push({ kind: 'L', p: sub[sub.length - 1] });
     } else {
-      ops.push(...fitContourSegment(sub, bezierErrPx, 0, 6));
+      const subDp = mergeCollinearSegments(
+        rdpOpen(sub, Math.max(1.1, 0.55 * upscaleFactor)),
+        false,
+        3.0,
+        Math.max(1.0, 0.5 * upscaleFactor),
+      );
+      let isPiecewiseCornerPoly = subDp.length >= 3 && subDp.length <= 5;
+      if (isPiecewiseCornerPoly) {
+        for (let vk = 1; vk < subDp.length - 1; vk++) {
+          const aPt = subDp[vk - 1];
+          const bPt = subDp[vk];
+          const cPt = subDp[vk + 1];
+          const l1 = Math.hypot(bPt.x - aPt.x, bPt.y - aPt.y);
+          const l2 = Math.hypot(cPt.x - bPt.x, cPt.y - bPt.y);
+          if (l1 < 1e-4 || l2 < 1e-4) {
+            isPiecewiseCornerPoly = false;
+            break;
+          }
+          const cosT = Math.max(
+            -1,
+            Math.min(1, ((bPt.x - aPt.x) * (cPt.x - bPt.x) + (bPt.y - aPt.y) * (cPt.y - bPt.y)) / (l1 * l2)),
+          );
+          const turnDeg = (Math.acos(cosT) * 180) / Math.PI;
+          if (turnDeg < 26) {
+            isPiecewiseCornerPoly = false;
+            break;
+          }
+        }
+      }
+      if (isPiecewiseCornerPoly) {
+        const snappedSub = angleSnap
+          ? snapCadAngles(snapOrthogonal45(subDp, false), false, 1.5, upscaleFactor)
+          : subDp;
+        for (let vk = 1; vk < snappedSub.length; vk++) {
+          ops.push({ kind: 'L', p: snappedSub[vk] });
+        }
+      } else {
+        ops.push(...fitContourSegment(sub, bezierErrPx, 0, 6));
+      }
     }
   }
 
@@ -2442,7 +2446,8 @@ function buildPathWithArcs(
     const span = arcSpans[idx];
     const inSeg = straightPieces[idx];
     const outSeg = idx + 1 < straightPieces.length ? straightPieces[idx + 1] : tailPoly;
-    const arcLen = perimeter(ptsWork.slice(span.startIdx, span.endIdx + 1), false);
+    const arcRawPts = ptsWork.slice(span.startIdx, span.endIdx + 1);
+    const arcLen = perimeter(arcRawPts, false);
     const pStartRaw = ptsWork[span.startIdx];
     const pEndRaw = ptsWork[span.endIdx];
     let tan = enforceSlotArcTangency(
@@ -2452,6 +2457,7 @@ function buildPathWithArcs(
       pEndRaw,
       span.r,
       arcLen,
+      arcRawPts,
     );
     const slotApplied =
       Math.hypot(tan.pStart.x - pStartRaw.x, tan.pStart.y - pStartRaw.y) > 1e-4 ||
@@ -2847,6 +2853,7 @@ function vectorizePolygonalFretworkMode(
   filteredNoiseCount: number;
   autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
   hollowTextDetected: boolean;
+  patternReport?: PatternReconstructionReport;
 } {
   const { loops, filteredNoiseCount: initialFiltered } = extractOrderedContainmentLoops(
     preprocessed,
@@ -2892,11 +2899,7 @@ function vectorizePolygonalFretworkMode(
   const outerContourEnts: ContourEntity[] = [];
   let pocketCircles: CncCircle[] = [];
   const pocketContourEnts: ContourEntity[] = [];
-  const pocketCircleExtra: Array<{
-    snappedFromMm?: number;
-    isTypography?: boolean;
-    confidence?: number;
-  }> = [];
+  const pocketCircleExtra: Array<{ snappedFromMm?: number; isTypography?: boolean }> = [];
   const rawCenterlines: ContourEntity[] = [];
   let entSeq = 1;
 
@@ -2930,9 +2933,9 @@ function vectorizePolygonalFretworkMode(
     const hasCollapsedMidline = hollowInfo.collapsedMidlines.has(i);
     let workingArea = hasCollapsedMidline ? polygonArea(workingPts) : item.area;
 
-    // Non-line-art fretwork panels preserve concentric double-wall pocket collapse;
-    // CAD line-art Contour View renders BOTH outer and inner boundary walls intact.
-    if (!isLineArt && !isOuter && childrenOf[i].length === 1 && !hasCollapsedMidline) {
+    // Non-line-art fretwork panels preserve concentric double-wall pocket collapse when hollowStrokeDetection is enabled;
+    // CAD line-art Contour View and isolated artwork crops preserve BOTH outer and inner boundary walls intact.
+    if (hollowStrokeDetection && !isLineArt && !isOuter && childrenOf[i].length === 1 && !hasCollapsedMidline) {
       const cIdx = childrenOf[i][0];
       if (childrenOf[cIdx].length === 0) {
         const midPts = collapseDoubleWallPocketPair(
@@ -3010,18 +3013,10 @@ function vectorizePolygonalFretworkMode(
           ...(isTypography ? { isTypography: true } : {}),
         };
         if (isOuter) {
-          outerCircleEnts.push(
-            createCircleEntity(`pf-c-${entSeq++}`, circle, {
-              confidence: circleFitConfidence(fit),
-            }),
-          );
+          outerCircleEnts.push(createCircleEntity(`pf-c-${entSeq++}`, circle));
         } else {
           pocketCircles.push(circle);
-          pocketCircleExtra.push({
-            snappedFromMm,
-            isTypography,
-            confidence: circleFitConfidence(fit),
-          });
+          pocketCircleExtra.push({ snappedFromMm, isTypography });
         }
         continue;
       }
@@ -3097,13 +3092,18 @@ function vectorizePolygonalFretworkMode(
     let pocketPolys = pocketIndices.map((idx) => aligned[idx]);
 
     if (autoGridSnap) {
-      const grid = detectPeriodicGrid(
+      const rawGrid = detectPeriodicGrid(
         preprocessed.binaryMask,
         preprocessed.width,
         preprocessed.height,
-        scaleMm,
+        geomScaleMm,
       );
-      if (grid) {
+      if (rawGrid) {
+        const grid = {
+          ...rawGrid,
+          dxMm: rawGrid.dxPx * scaleMm,
+          dyMm: rawGrid.dyPx * scaleMm,
+        };
         autoGridDetected = {
           cols: grid.cols,
           rows: grid.rows,
@@ -3116,17 +3116,37 @@ function vectorizePolygonalFretworkMode(
       }
     }
 
+    var patternReport: PatternReconstructionReport | undefined;
     if (normalizeRepeated) {
+      let pocketReport: PatternReconstructionReport | undefined;
+      let outerReport: PatternReconstructionReport | undefined;
       if (pocketPolys.length >= 2) {
-        pocketPolys = normalizeRepeatedShapes(pocketPolys, {
+        const res = normalizeRepeatedShapes(pocketPolys, {
           upscaleFactor: preprocessed.upscaleFactor,
-        }).polys;
+          scaleMm,
+        });
+        pocketPolys = res.polys;
+        pocketReport = res.report;
       }
       if (outerPolys.length >= 2) {
-        outerPolys = normalizeRepeatedShapes(outerPolys, {
+        const res = normalizeRepeatedShapes(outerPolys, {
           upscaleFactor: preprocessed.upscaleFactor,
-        }).polys;
+          scaleMm,
+        });
+        outerPolys = res.polys;
+        outerReport = res.report;
       }
+      patternReport = {
+        enabled: true,
+        clusterCount: (pocketReport?.clusterCount ?? 0) + (outerReport?.clusterCount ?? 0),
+        replacedCount: (pocketReport?.replacedCount ?? 0) + (outerReport?.replacedCount ?? 0),
+        totalAnalyzedShapes: pocketPolys.length + outerPolys.length,
+        clusters: [...(outerReport?.clusters ?? []), ...(pocketReport?.clusters ?? [])],
+        rejectedCandidates: [
+          ...(outerReport?.rejectedCandidates ?? []),
+          ...(pocketReport?.rejectedCandidates ?? []),
+        ].slice(0, 24),
+      };
     }
 
     for (let oiIdx = 0; oiIdx < outerPolys.length; oiIdx++) {
@@ -3159,9 +3179,6 @@ function vectorizePolygonalFretworkMode(
 
   const pocketCircleEnts: CircleEntity[] = pocketCircles.map((c, idx) =>
     createCircleEntity(`pf-pc-${idx + 1}`, c, {
-      ...(pocketCircleExtra[idx]?.confidence !== undefined
-        ? { confidence: pocketCircleExtra[idx].confidence }
-        : {}),
       ...(pocketCircleExtra[idx]?.snappedFromMm
         ? {
             manufacturing: {
@@ -3193,6 +3210,7 @@ function vectorizePolygonalFretworkMode(
     filteredNoiseCount,
     autoGridDetected,
     hollowTextDetected: hollowInfo.isHollowOutlined,
+    patternReport,
   };
 }
 
@@ -3312,11 +3330,24 @@ function vectorizeOrganicCurveMode(
 } {
   const { loops, filteredNoiseCount } = extractOrderedContainmentLoops(preprocessed, minAreaPx2, geomScaleMm);
 
+  const maxOuterAreaMm2 =
+    loops.reduce((mx, l) => (l.isOuter && l.area > mx ? l.area : mx), 0) * geomScaleMm * geomScaleMm;
+  const hasLargerOuter = maxOuterAreaMm2 >= 25.0;
+
   const entities: PrimitiveGeometryEntity[] = [];
   let entSeq = 1;
+  let extraFiltered = 0;
 
   for (const item of loops) {
     const isOuter = item.isOuter;
+    if (
+      isMicroFeatureLoop(item.pts, item.area, geomScaleMm, isOuter, hasLargerOuter, {
+        isProtectedText: item.isTextRow,
+      })
+    ) {
+      extraFiltered++;
+      continue;
+    }
     const layer: CncLayerName = isOuter ? 'outer_perimeter' : 'inner_pockets';
     const winding: 'ccw' | 'cw' = isOuter ? 'ccw' : 'cw';
 
@@ -3349,7 +3380,6 @@ function vectorizeOrganicCurveMode(
         };
         entities.push(
           createCircleEntity(`org-c-${entSeq++}`, circle, {
-            confidence: circleFitConfidence(fit),
             ...(snappedFromMm
               ? {
                   manufacturing: {
@@ -3387,7 +3417,7 @@ function vectorizeOrganicCurveMode(
 
   return {
     entities,
-    filteredNoiseCount,
+    filteredNoiseCount: filteredNoiseCount + extraFiltered,
   };
 }
 
@@ -3453,9 +3483,33 @@ function fitHybridCurveSpanOps(
   scaleMm: number,
 ): FittedCurveOp[] {
   if (subSpan.length < 2) return [];
+  const pStart = subSpan[0];
+  const pEnd = subSpan[subSpan.length - 1];
+  const chordLen = Math.hypot(pEnd.x - pStart.x, pEnd.y - pStart.y);
   const spanLenMm = perimeter(subSpan, false) * scaleMm;
   if (spanLenMm < 0.45 && subSpan.length <= 10) {
-    return [{ kind: 'L', p: subSpan[subSpan.length - 1] }];
+    return [{ kind: 'L', p: pEnd }];
+  }
+  if (chordLen > 0.5) {
+    const ux = (pEnd.x - pStart.x) / chordLen;
+    const uy = (pEnd.y - pStart.y) / chordLen;
+    let maxDev = 0;
+    let sumSigned = 0;
+    for (let si = 1; si < subSpan.length - 1; si++) {
+      const signed = (subSpan[si].x - pStart.x) * -uy + (subSpan[si].y - pStart.y) * ux;
+      const absD = Math.abs(signed);
+      if (absD > maxDev) maxDev = absD;
+      sumSigned += signed;
+    }
+    const meanSigned = subSpan.length > 2 ? Math.abs(sumSigned / (subSpan.length - 2)) : 0;
+    const straightSpanDevTol = Math.max(0.95, 0.48 * upscaleFactor);
+    if (
+      maxDev <= straightSpanDevTol &&
+      maxDev <= chordLen * 0.035 &&
+      meanSigned <= Math.max(0.32, 0.16 * upscaleFactor)
+    ) {
+      return [{ kind: 'L', p: pEnd }];
+    }
   }
   const minArcRadiusPx = Math.max(10, 4.5 * upscaleFactor);
   const arcMaxErrPx = Math.min(
@@ -3488,6 +3542,46 @@ function fitHybridCurveSpanOps(
     }
   }
   const smoothed = smoothOpenSpanPreservingEndpoints(subSpan, 5);
+  const subDp = mergeCollinearSegments(
+    rdpOpen(subSpan, Math.max(0.95, 0.52 * upscaleFactor)),
+    false,
+    2.5,
+    Math.max(1.0, 0.5 * upscaleFactor),
+  );
+  if (subDp.length === 2) {
+    return [{ kind: 'L', p: pEnd }];
+  }
+  if (subDp.length >= 3 && subDp.length <= 5) {
+    let minTurn = 180;
+    let maxTurn = 0;
+    let validTurns = true;
+    for (let vk = 1; vk < subDp.length - 1; vk++) {
+      const aPt = subDp[vk - 1];
+      const bPt = subDp[vk];
+      const cPt = subDp[vk + 1];
+      const l1 = Math.hypot(bPt.x - aPt.x, bPt.y - aPt.y);
+      const l2 = Math.hypot(cPt.x - bPt.x, cPt.y - bPt.y);
+      if (l1 < 1e-4 || l2 < 1e-4) {
+        validTurns = false;
+        break;
+      }
+      const cosT = Math.max(
+        -1,
+        Math.min(1, ((bPt.x - aPt.x) * (cPt.x - bPt.x) + (bPt.y - aPt.y) * (cPt.y - bPt.y)) / (l1 * l2)),
+      );
+      const turnDeg = (Math.acos(cosT) * 180) / Math.PI;
+      if (turnDeg < minTurn) minTurn = turnDeg;
+      if (turnDeg > maxTurn) maxTurn = turnDeg;
+    }
+    if (
+      validTurns &&
+      minTurn >= 20 &&
+      maxTurn >= 45 &&
+      maxPolylineDeviation(subSpan, subDp) <= Math.max(1.15, 0.65 * upscaleFactor)
+    ) {
+      return subDp.slice(1).map((p) => ({ kind: 'L' as const, p }));
+    }
+  }
   return fitContourSegment(smoothed, curveFitTol, 0, 4);
 }
 
@@ -3546,8 +3640,8 @@ export function fitClosedContourHybrid(
     geomScaleMm,
     Math.max(0.5, 0.2 * upscaleFactor),
   );
-  const straightMaxDev = Math.max(0.55, 0.25 * upscaleFactor);
-  const straightChordMin = Math.max(12, 1.0 / Math.max(1e-5, geomScaleMm));
+  const straightMaxDev = Math.max(0.95, 0.48 * upscaleFactor);
+  const straightChordMin = Math.max(8, 0.7 / Math.max(1e-5, geomScaleMm));
   const curveFitTol = Math.max(1.5 * upscaleFactor, 0.06 / Math.max(1e-5, geomScaleMm));
 
   const dpPoly = approxPolyDp(pts, true, dpTol);
@@ -3613,6 +3707,28 @@ export function fitClosedContourHybrid(
     return (Math.acos(cosT) * 180) / Math.PI;
   };
 
+  const maxChamferSegLen = Math.max(11, 5.5 * upscaleFactor);
+  const effectiveCornerTurn = (edgeIdx: number, dir: -1 | 1): number => {
+    const direct = dir < 0 ? turnBetween(edgeIdx - 1, edgeIdx) : turnBetween(edgeIdx, edgeIdx + 1);
+    const selfLen = chordDirs[edgeIdx].len;
+    if (direct >= 25 || selfLen < Math.max(24, 3.5 * upscaleFactor)) return direct;
+    let chamferSum = 0;
+    let bestTurn = direct;
+    let cur = edgeIdx;
+    for (let step = 1; step <= 2; step++) {
+      cur = (cur + dir + m) % m;
+      const segLen = chordDirs[cur].len;
+      if (segLen <= 1e-4 || segLen > maxChamferSegLen) break;
+      chamferSum += segLen;
+      if (chamferSum > maxChamferSegLen * 1.45 || selfLen < chamferSum * 3.0) break;
+      const nxt = (cur + dir + m) % m;
+      const bridgedTurn = dir < 0 ? turnBetween(nxt, edgeIdx) : turnBetween(edgeIdx, nxt);
+      if (bridgedTurn > bestTurn) bestTurn = bridgedTurn;
+      if (bestTurn >= 25) break;
+    }
+    return bestTurn;
+  };
+
   const isStraight = new Array<boolean>(m).fill(false);
   for (let k = 0; k < m; k++) {
     const { ux, uy, len: chordLen } = chordDirs[k];
@@ -3629,15 +3745,20 @@ export function fitClosedContourHybrid(
       sumSigned += signed;
     }
     const meanSigned = interiorCount > 0 ? Math.abs(sumSigned / interiorCount) : 0;
-    const inTurn = turnBetween(k - 1, k);
-    const outTurn = turnBetween(k, k + 1);
+    const inTurn = effectiveCornerTurn(k, -1);
+    const outTurn = effectiveCornerTurn(k, 1);
     const hasCornerEnds = inTurn >= 25 && outTurn >= 25;
+    const isLongFlatEdge =
+      chordLen >= Math.max(55, 4.0 / Math.max(1e-5, geomScaleMm)) &&
+      maxDev <= chordLen * 0.015 &&
+      meanSigned <= Math.max(0.55, 0.28 * upscaleFactor);
     if (
       maxDev <= straightMaxDev &&
-      meanSigned <= Math.max(0.22, 0.12 * upscaleFactor) &&
+      maxDev <= chordLen * 0.038 &&
+      (meanSigned <= Math.max(0.32, 0.16 * upscaleFactor) || isLongFlatEdge) &&
       (hasCornerEnds ||
-        (chordLen >= Math.max(45, 3.5 / Math.max(1e-5, geomScaleMm)) && inTurn >= 15 && outTurn >= 15) ||
-        (chordLen >= Math.max(60, 4.5 / Math.max(1e-5, geomScaleMm)) && inTurn >= 4 && outTurn >= 4))
+        (chordLen >= Math.max(36, 2.8 / Math.max(1e-5, geomScaleMm)) && inTurn >= 14 && outTurn >= 14) ||
+        (chordLen >= Math.max(55, 4.0 / Math.max(1e-5, geomScaleMm)) && inTurn >= 4 && outTurn >= 4))
     ) {
       isStraight[k] = true;
     }
@@ -3675,8 +3796,8 @@ export function fitClosedContourHybrid(
       }
       if (!isStraight[runEnd] || runEnd === prevK || steps >= maxCornerSteps) continue;
 
-      const maxCornerGapLen = Math.max(14, 7.0 * upscaleFactor);
-      const maxCornerSnapDist = Math.max(10, 5.0 * upscaleFactor);
+      const maxCornerGapLen = Math.max(16, 8.0 * upscaleFactor);
+      const maxCornerSnapDist = Math.max(12, 6.0 * upscaleFactor);
       const pGapStart = snappedPts[k];
       const pGapEnd = snappedPts[runEnd];
       const gapPts = sliceCyclic(pts, indices[k], indices[runEnd]);
@@ -3874,7 +3995,15 @@ function vectorizeSingleColorContours(
   filteredNoiseCount: number;
 } {
   let filteredNoiseCount = 0;
-  const validLoops: Array<{ pts: Point[]; area: number }> = [];
+  const validLoops: Array<{
+    pts: Point[];
+    area: number;
+    perim: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  }> = [];
 
   for (const pts of rawContours) {
     const perim = perimeter(pts, true);
@@ -3883,7 +4012,17 @@ function vectorizeSingleColorContours(
       filteredNoiseCount++;
       continue;
     }
-    validLoops.push({ pts, area });
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    validLoops.push({ pts, area, perim, minX, maxX, minY, maxY });
   }
 
   if (validLoops.length === 0) {
@@ -3897,18 +4036,59 @@ function vectorizeSingleColorContours(
 
   const numLoops = validLoops.length;
   const encCounts = new Int32Array(numLoops);
+  const parentIdx = new Int32Array(numLoops).fill(-1);
   const hasChildHole = new Uint8Array(numLoops);
   for (let i = 0; i < numLoops; i++) {
     const probe = validLoops[i].pts[0];
     let enc = 0;
+    let bestParent = -1;
+    let bestParentArea = Infinity;
     for (let j = 0; j < numLoops; j++) {
       if (i === j || validLoops[j].area <= validLoops[i].area) continue;
       if (pointInPolygon(probe, validLoops[j].pts)) {
         enc++;
         hasChildHole[j] = 1;
+        if (validLoops[j].area < bestParentArea) {
+          bestParentArea = validLoops[j].area;
+          bestParent = j;
+        }
       }
     }
     encCounts[i] = enc;
+    parentIdx[i] = bestParent;
+  }
+
+  const textRowIndices =
+    geomScaleMm > 0
+      ? detectHorizontalTextRowIndices(
+          validLoops.map((l, idx) => ({
+            minX: l.minX,
+            maxX: l.maxX,
+            minY: l.minY,
+            maxY: l.maxY,
+            isOuter: encCounts[idx] % 2 === 0,
+          })),
+          geomScaleMm,
+          upscaleFactor,
+        )
+      : new Set<number>();
+
+  let maxOuterArea = 0;
+  for (let i = 0; i < numLoops; i++) {
+    if (encCounts[i] % 2 === 0 && validLoops[i].area > maxOuterArea) {
+      maxOuterArea = validLoops[i].area;
+    }
+  }
+  const hasLargerOuter = maxOuterArea * geomScaleMm * geomScaleMm >= 25.0;
+
+  const tinyHoleCountByParent = new Int32Array(numLoops);
+  for (let i = 0; i < numLoops; i++) {
+    if (encCounts[i] % 2 !== 1 || parentIdx[i] < 0) continue;
+    const pIdx = parentIdx[i];
+    const areaMm2 = validLoops[i].area * geomScaleMm * geomScaleMm;
+    if (validLoops[i].area < validLoops[pIdx].area * 0.006 && areaMm2 < 3.5) {
+      tinyHoleCountByParent[pIdx]++;
+    }
   }
 
   const circles: CircleEntity[] = [];
@@ -3917,11 +4097,50 @@ function vectorizeSingleColorContours(
   let embeddedHoleCount = 0;
 
   for (let i = 0; i < numLoops; i++) {
-    const { pts } = validLoops[i];
+    const loop = validLoops[i];
+    const { pts, area, perim, minX, maxX, minY, maxY } = loop;
     const isHole = encCounts[i] % 2 === 1;
     if (contourFilter === 'outer_only' && isHole) continue;
     if (contourFilter === 'inner_only' && !isHole) continue;
-    if (isHole) embeddedHoleCount++;
+
+    const areaMm2 = area * geomScaleMm * geomScaleMm;
+    const bwMm = (maxX - minX) * geomScaleMm;
+    const bhMm = (maxY - minY) * geomScaleMm;
+    const minSpanMm = Math.min(bwMm, bhMm);
+    const maxSpanMm = Math.max(bwMm, bhMm);
+    const isProtectedOuter = !isHole && textRowIndices.has(i);
+
+    if (!isHole && hasLargerOuter && !isProtectedOuter) {
+      if ((area < maxOuterArea * 0.004 && areaMm2 < 1.2) || (maxSpanMm < 0.65 && areaMm2 < 0.45)) {
+        filteredNoiseCount++;
+        continue;
+      }
+    }
+
+    if (isHole) {
+      const pIdx = parentIdx[i];
+      const circularity = perim > 0 ? (4 * Math.PI * area) / (perim * perim) : 0;
+      const equivDiamMm = 2 * Math.sqrt(Math.max(0, areaMm2) / Math.PI);
+      const isLegitCircleHole = circularity >= 0.85 && equivDiamMm >= 0.7 && pts.length >= 12;
+      const parentProtectedText = pIdx >= 0 && textRowIndices.has(pIdx);
+      const isTinyNoiseHole =
+        !isLegitCircleHole &&
+        (areaMm2 < 0.22 ||
+          minSpanMm < 0.38 ||
+          (!parentProtectedText &&
+            pIdx >= 0 &&
+            area < validLoops[pIdx].area * 0.0022 &&
+            areaMm2 < 2.2) ||
+          (pIdx >= 0 &&
+            tinyHoleCountByParent[pIdx] >= 8 &&
+            area < validLoops[pIdx].area * 0.006 &&
+            areaMm2 < 3.5));
+      if (isTinyNoiseHole) {
+        filteredNoiseCount++;
+        continue;
+      }
+      embeddedHoleCount++;
+    }
 
     if (!isHole && !hasChildHole[i]) {
       const smoothPoly = approxPolyDp(pts, true, Math.max(0.65, 0.35 * upscaleFactor));
@@ -3945,8 +4164,6 @@ function vectorizeSingleColorContours(
               layer: 'outer_perimeter',
               fill: fillHex,
               stroke: 'none',
-            }, {
-              confidence: circleFitConfidence(fit),
             }),
           );
           continue;
@@ -4131,7 +4348,7 @@ function vectorizeContourLogoMode(
 
 export function vectorizeCncRaster(
   source: RasterBuffer,
-  targetWidthMm = 500,
+  targetWidthMm = 100,
   mode: EngineMode = 'auto',
   cachedPreprocessed?: CncPreprocessResult,
   options: VectorizeOptions = {},
@@ -4177,6 +4394,7 @@ export function vectorizeCncRaster(
   const contourFilter: ContourFilterMode = options.contourFilter ?? 'all';
   const normalizeRepeated = options.normalizeRepeatedShapes ?? false;
 
+  const tPre0 = performance.now();
   const preprocessed =
     cachedPreprocessed &&
     (options.smoothingRadiusPx === undefined ||
@@ -4192,8 +4410,13 @@ export function vectorizeCncRaster(
           sharpenAmount: options.sharpenAmount,
           sourceMetadata: options.sourceMetadata,
         });
+  const preprocessMs =
+    preprocessed.preprocessMs !== undefined
+      ? preprocessed.preprocessMs
+      : Number((performance.now() - tPre0).toFixed(2));
   const smoothingRadiusPx = preprocessed.smoothingRadiusPx;
 
+  const tDetect0 = performance.now();
   const distinctColorCount =
     mode === 'auto' && preprocessed.isColorImage && preprocessed.smoothedRgb
       ? countDistinctForegroundColors(
@@ -4217,13 +4440,15 @@ export function vectorizeCncRaster(
           preprocessed.isoLevel,
         )
       : mode;
+  const detectModeMs = Number((performance.now() - tDetect0).toFixed(2));
+  const tTrace0 = performance.now();
 
   const decimals = resolvedMode === 'contour_logo' ? 2 : 3;
   const scaleMm = targetWidthMm / preprocessed.width;
   const heightMm = preprocessed.height * scaleMm;
   const geomScaleMm = Math.max(
     100 / Math.max(1, preprocessed.width),
-    Math.min(scaleMm, 160 / Math.max(1, preprocessed.width)),
+    Math.min(scaleMm, 120 / Math.max(1, preprocessed.width)),
   );
   const lineArtInfo = classifyLineArtVsFill(
     preprocessed.binaryMask,
@@ -4236,9 +4461,6 @@ export function vectorizeCncRaster(
   );
 
   let canonicalPrimitives: PrimitiveGeometryEntity[] = [];
-  let regionalExtraEntities: GeometryEntity[] | null = null;
-  let regionalRelationships: GeometryRelationship[] = [];
-  let regionalAnalysis: RegionalAnalysisSummary | undefined;
   let cadClosedContours: ContourEntity[] = [];
   let dedupedSegments = 0;
   let embeddedHoleCount = 0;
@@ -4246,57 +4468,10 @@ export function vectorizeCncRaster(
   let paletteColors: string[] = [];
   let autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null = null;
   let hollowTextDetected = false;
+  let patternReport: PatternReconstructionReport | undefined;
   let cadSeq = 1;
 
-  const shouldRunRegional =
-    (options.regionalAnalysis ?? mode === 'auto') &&
-    resolvedMode !== 'contour_logo' &&
-    !(preprocessed.isColorImage && distinctColorCount >= 3);
-
-  const regionalOut = shouldRunRegional
-    ? analyzeAndReconstructRegions({
-        preprocessed,
-        globalPrior: resolvedMode,
-        scaleMm,
-        geomScaleMm,
-        minAreaPx2,
-        decimals,
-        polygonalToleranceMm,
-        angleSnap,
-        snapHoleDiameters,
-        hollowStrokeDetection,
-        forceRegionalMerge: options.forceRegionalMerge,
-        toolkit: {
-          extractOrderedContainmentLoops,
-          extractSkeletonChains,
-          refineSkeletonChainSubpixel,
-          approxPolyDp,
-          polygonArea,
-          perimeter,
-          pointInPolygon,
-          findSharpCorners,
-          fitOrganicClosedLoop,
-          buildPathWithArcs,
-          fitClosedContourHybrid,
-          pointsToContourSegments,
-          buildCanonicalContourEntity,
-          circleFitConfidence,
-          enrichPrimitiveEntityMetadata,
-        },
-      })
-    : null;
-
-  if (regionalOut) {
-    regionalAnalysis = regionalOut.summary;
-  }
-
-  if (regionalOut?.reconstruction) {
-    regionalExtraEntities = regionalOut.reconstruction.entities;
-    regionalRelationships = regionalOut.reconstruction.relationships;
-    filteredNoiseCount = regionalOut.reconstruction.filteredNoiseCount;
-    dedupedSegments = regionalOut.reconstruction.dedupedSegments;
-    hollowTextDetected = regionalOut.reconstruction.hollowTextDetected;
-  } else if (resolvedMode === 'contour_logo') {
+  if (resolvedMode === 'contour_logo') {
     const contourOut = vectorizeContourLogoMode(
       preprocessed,
       scaleMm,
@@ -4343,6 +4518,7 @@ export function vectorizeCncRaster(
     filteredNoiseCount = polyOut.filteredNoiseCount;
     autoGridDetected = polyOut.autoGridDetected;
     hollowTextDetected = polyOut.hollowTextDetected;
+    patternReport = polyOut.patternReport;
   } else {
     // Stage 2A (CAD Centerline): Toggleable Hollow / Outlined Double-Wall Typography handling
     const preLoopsOut = extractOrderedContainmentLoops(preprocessed, minAreaPx2, geomScaleMm);
@@ -4577,7 +4753,6 @@ export function vectorizeCncRaster(
             };
             canonicalPrimitives.push(
               createCircleEntity(`cad-c-${cadSeq++}`, circle, {
-                confidence: circleFitConfidence(fit),
                 ...(snappedFromMm
                   ? {
                       manufacturing: {
@@ -4791,7 +4966,6 @@ export function vectorizeCncRaster(
             };
             canonicalPrimitives.push(
               createCircleEntity(`cad-c-${cadSeq++}`, circle, {
-                confidence: circleFitConfidence(fit),
                 ...(snappedFromMm
                   ? {
                       manufacturing: {
@@ -4953,16 +5127,19 @@ export function vectorizeCncRaster(
         }
       }
 
-      for (const dashPts of collapsedDashes) {
-        const segs = pointsToContourSegments(dashPts, scaleMm, false);
-        const cnt = buildCanonicalContourEntity({
-          id: `cad-cl-${cadSeq++}`,
-          segments: segs,
-          closed: false,
-          layer: 'centerlines_score',
-          dashed: true,
-        });
-        if (cnt) rawCenterlines.push(cnt);
+      if (collapsedDashes.length > 0) {
+        const classifiedCollapsed = classifyDashedHiddenChains(collapsedDashes, geomScaleMm);
+        for (const item of classifiedCollapsed) {
+          const segs = pointsToContourSegments(item.pointsPx, scaleMm, false);
+          const cnt = buildCanonicalContourEntity({
+            id: `cad-cl-${cadSeq++}`,
+            segments: segs,
+            closed: false,
+            layer: 'centerlines_score',
+            dashed: item.dashed,
+          });
+          if (cnt) rawCenterlines.push(cnt);
+        }
       }
 
       const dedup = deduplicateCenterlineEntities(cadClosedContours, rawCenterlines, 0.02);
@@ -5084,92 +5261,44 @@ export function vectorizeCncRaster(
     }
   }
 
+  const traceMs = Number((performance.now() - tTrace0).toFixed(2));
+  const tPost0 = performance.now();
+
   const widthMmRounded = Number(formatCoord(targetWidthMm, decimals));
   const heightMmRounded = Number(formatCoord(heightMm, decimals));
 
-  let finalEntities: GeometryEntity[];
-  let tileRepeatApplied = false;
-
-  if (regionalExtraEntities) {
-    if ((symmetryMode !== 'none' || options.tileRepeat?.enabled) && resolvedMode !== 'contour_logo') {
-      const tempDoc = buildVectorDocument({
-        widthMm: widthMmRounded,
-        heightMm: heightMmRounded,
-        decimals,
-        entities: regionalExtraEntities,
-      });
-      let flatPrims = resolveWorldPrimitives(tempDoc).map((ent) =>
-        enrichPrimitiveEntityMetadata(ent, scaleMm),
-      );
-      if (symmetryMode !== 'none') {
-        flatPrims = applySymmetryToEntities({
-          symmetryMode,
-          widthMm: widthMmRounded,
-          heightMm: heightMmRounded,
-          decimals,
-          entities: flatPrims,
-        });
-      }
-      finalEntities = flatPrims;
-      if (options.tileRepeat?.enabled) {
-        const tiled = applyTileRepeatToEntities({
-          config: options.tileRepeat,
-          widthMm: widthMmRounded,
-          heightMm: heightMmRounded,
-          decimals,
-          entities: flatPrims,
-        });
-        finalEntities = tiled.entities;
-        tileRepeatApplied = tiled.applied;
-      }
-    } else {
-      finalEntities = regionalExtraEntities;
-    }
-  } else {
-    canonicalPrimitives = canonicalPrimitives.map((ent) =>
-      enrichPrimitiveEntityMetadata(ent, scaleMm),
-    );
-
-    // Optional symmetry mirroring across X / Y / Quad axes directly on canonical entities
-    if (symmetryMode !== 'none' && resolvedMode !== 'contour_logo') {
-      canonicalPrimitives = applySymmetryToEntities({
-        symmetryMode,
-        widthMm: widthMmRounded,
-        heightMm: heightMmRounded,
-        decimals,
-        entities: canonicalPrimitives,
-      });
-    }
-
-    // Optional Master Motif / Tile Repeat directly on canonical entities (creates InstanceEntity + relationships)
-    finalEntities = canonicalPrimitives;
-    if (options.tileRepeat?.enabled && resolvedMode !== 'contour_logo') {
-      const tiled = applyTileRepeatToEntities({
-        config: options.tileRepeat,
-        widthMm: widthMmRounded,
-        heightMm: heightMmRounded,
-        decimals,
-        entities: canonicalPrimitives,
-      });
-      finalEntities = tiled.entities;
-      tileRepeatApplied = tiled.applied;
-    }
+  // Optional symmetry mirroring across X / Y / Quad axes directly on canonical entities
+  if (symmetryMode !== 'none' && resolvedMode !== 'contour_logo') {
+    canonicalPrimitives = applySymmetryToEntities({
+      symmetryMode,
+      widthMm: widthMmRounded,
+      heightMm: heightMmRounded,
+      decimals,
+      entities: canonicalPrimitives,
+    });
   }
 
-  // Optional Inner / Outer Contour Stripping Filter on canonical entities (pruning unreferenced prototypes)
+  // Optional Master Motif / Tile Repeat directly on canonical entities (creates InstanceEntity + relationships)
+  let tileRepeatApplied = false;
+  let finalEntities: GeometryEntity[] = canonicalPrimitives;
+  if (options.tileRepeat?.enabled && resolvedMode !== 'contour_logo') {
+    const tiled = applyTileRepeatToEntities({
+      config: options.tileRepeat,
+      widthMm: widthMmRounded,
+      heightMm: heightMmRounded,
+      decimals,
+      entities: canonicalPrimitives,
+    });
+    finalEntities = tiled.entities;
+    tileRepeatApplied = tiled.applied;
+  }
+
+  // Optional Inner / Outer Contour Stripping Filter on canonical entities
   if (contourFilter === 'outer_only') {
     finalEntities = finalEntities.filter(
       (e) =>
         e.parentId === '__proto__' ||
         (e.layer !== 'inner_pockets' && e.layer !== 'holes'),
-    );
-    const referencedProtoIds = new Set(
-      finalEntities
-        .filter((e): e is Extract<GeometryEntity, { kind: 'instance' }> => e.kind === 'instance')
-        .map((e) => e.sourceId),
-    );
-    finalEntities = finalEntities.filter(
-      (e) => e.parentId !== '__proto__' || referencedProtoIds.has(e.id),
     );
     embeddedHoleCount = 0;
   } else if (contourFilter === 'inner_only' && resolvedMode !== 'contour_logo') {
@@ -5177,14 +5306,6 @@ export function vectorizeCncRaster(
       (e) =>
         e.parentId === '__proto__' ||
         (e.layer !== 'outer_perimeter' && e.layer !== 'outer_profile'),
-    );
-    const referencedProtoIds = new Set(
-      finalEntities
-        .filter((e): e is Extract<GeometryEntity, { kind: 'instance' }> => e.kind === 'instance')
-        .map((e) => e.sourceId),
-    );
-    finalEntities = finalEntities.filter(
-      (e) => e.parentId !== '__proto__' || referencedProtoIds.has(e.id),
     );
   }
 
@@ -5197,17 +5318,12 @@ export function vectorizeCncRaster(
     decimals,
     solidContour,
     entities: finalEntities,
-    relationships: regionalRelationships,
     metadata: {
       resolvedMode,
       isLineArt: lineArtInfo.isLineArt,
       hollowTextDetected,
       estimatedStrokeWidthMm: lineArtInfo.estimatedStrokeWidthMm,
-      symmetryMode,
-      tileRepeatApplied,
-      filteredNoiseCount,
       autoGridDetected,
-      regionalAnalysis,
     },
   });
 
@@ -5244,17 +5360,18 @@ export function vectorizeCncRaster(
         : 'polygonal_fretwork';
       const contourRes = vectorizeCncRaster(source, targetWidthMm, altMode, preprocessed, {
         ...options,
-        regionalAnalysis: false,
         _skipDualView: true,
       });
       contourSvg = contourRes.svg;
       contourDocument = contourRes.document ?? null;
+      if (!patternReport && contourRes.patternReport) {
+        patternReport = contourRes.patternReport;
+      }
     } else {
       contourSvg = svg;
       contourDocument = document;
       const clRes = vectorizeCncRaster(source, targetWidthMm, 'cad_centerline', preprocessed, {
         ...options,
-        regionalAnalysis: false,
         _skipDualView: true,
       });
       centerlineSvg = clRes.svg;
@@ -5270,6 +5387,11 @@ export function vectorizeCncRaster(
     };
   }
 
+  const fontMatches = !options._skipDualView
+    ? detectTextRegionsAndFontMatches(document, Boolean(options.fontMatchEnabled))
+    : undefined;
+
+  const postprocessMs = Number((performance.now() - tPost0).toFixed(2));
   const elapsedMs = performance.now() - t0;
 
   const sourceDiagnostic =
@@ -5337,6 +5459,14 @@ export function vectorizeCncRaster(
       overlapPx: 0,
       deduplicatedContours: 0,
     },
-    regionalAnalysis,
+    patternReport,
+    fontMatches,
+    stageTimingsMs: {
+      preprocessMs,
+      detectModeMs,
+      traceMs,
+      postprocessMs,
+      totalVectorizeMs: Number(elapsedMs.toFixed(2)),
+    },
   };
 }

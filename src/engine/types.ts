@@ -184,129 +184,6 @@ export interface TilingSummary {
   deduplicatedContours: number;
 }
 
-export type RegionType =
-  | 'geometric_cad'
-  | 'organic_contour'
-  | 'centerline_stroke'
-  | 'typography'
-  | 'repeated_motif'
-  | 'circular_arc'
-  | 'frame_border'
-  | 'unknown_mixed';
-
-export type SpecialistEngineKind =
-  | 'CADPrimitiveEngine'
-  | 'OrganicEngine'
-  | 'CenterlineEngine'
-  | 'TypographyEngine'
-  | 'PatternEngine'
-  | 'CircleArcEngine';
-
-export interface RegionFeatures {
-  bboxPx: { x: number; y: number; w: number; h: number };
-  bboxMm: { x: number; y: number; w: number; h: number };
-  areaPx2: number;
-  areaMm2: number;
-  perimeterPx: number;
-  perimeterMm: number;
-  strokeWidthEstimateMm: number;
-  contourComplexity: number;
-  holeCount: number;
-  lineCurveRatio: number;
-  circularity: number;
-  symmetry: number;
-  repeatedInstanceSimilarity: number;
-  textLikeness: number;
-  localDensity: number;
-  connectivity: number;
-}
-
-export interface RegionDiagnostic {
-  regionId: number;
-  label: string;
-  regionType: RegionType;
-  specialist: SpecialistEngineKind;
-  classificationConfidence: number;
-  reconstructionConfidence: number;
-  geometryConfidence: number;
-  overallConfidence: number;
-  lowConfidence: boolean;
-  runnerUpType: RegionType | null;
-  features: RegionFeatures;
-  entityCount: number;
-  formattedSummary: string;
-}
-
-export type TypographyStyleClass =
-  | 'filled'
-  | 'outlined'
-  | 'single_line'
-  | 'decorative';
-
-export type TypographyCncSemantic =
-  | 'cut'
-  | 'engraving'
-  | 'outline'
-  | 'counter'
-  | 'decorative_stroke';
-
-export interface GlyphTopologyDiagnostic {
-  glyphId: string;
-  regionId: number;
-  styleClass: TypographyStyleClass;
-  bboxMm: { x: number; y: number; w: number; h: number };
-  baselineOffsetMm: number;
-  strokeThicknessMm: number;
-  outerCount: number;
-  counterCount: number;
-  subContourCount: number;
-  strokePathCount: number;
-  componentCount: number;
-  eulerNumber: number;
-  cncSemantic: TypographyCncSemantic;
-  exemplarSourceId?: string;
-  repeatedGroupId?: string;
-  confidence: number;
-}
-
-export interface TextRegionDiagnostic {
-  regionId: number;
-  bboxPx: { x: number; y: number; w: number; h: number };
-  bboxMm: { x: number; y: number; w: number; h: number };
-  baselineAngleDeg: number;
-  baselineYInterceptMm: number;
-  estimatedCharCount: number;
-  glyphCount: number;
-  strokeThicknessMm: number;
-  medianGlyphHeightMm: number;
-  letterSpacingMm: number;
-  wordSpacingMm: number;
-  alignment: 'left' | 'center' | 'right' | 'baseline';
-  styleClass: TypographyStyleClass;
-  isFilled: boolean;
-  isOutlined: boolean;
-  isSingleLine: boolean;
-  isDecorative: boolean;
-  hasCounters: boolean;
-  counterCount: number;
-  repeatedGlyphClusters: number;
-  reusedExemplarCount: number;
-  confidence: number;
-  glyphs: GlyphTopologyDiagnostic[];
-}
-
-export interface RegionalAnalysisSummary {
-  enabled: boolean;
-  usedMixedPipeline: boolean;
-  globalPrior: ResolvedMode;
-  regionCount: number;
-  distinctTypes: RegionType[];
-  lowConfidenceCount: number;
-  regions: RegionDiagnostic[];
-  summaryLines: string[];
-  typographyRegions?: TextRegionDiagnostic[];
-}
-
 export type SharpenMode = 'off' | 'auto' | 'force';
 
 export interface VectorizeOptions {
@@ -340,10 +217,14 @@ export interface VectorizeOptions {
   contourFilter?: ContourFilterMode;
   /** Optional guarded similarity-clustering pass for rotated/translated repeated motifs. */
   normalizeRepeatedShapes?: boolean;
+  /** Optional deterministic advisory text/font candidate matcher (never replaces artwork). */
+  fontMatchEnabled?: boolean;
   /** Optional source file metadata captured during image ingestion. */
   sourceMetadata?: Partial<SourceRasterMetadata>;
   /** Preserve native high-resolution pixels without downsampling (default true). */
   preserveNativeResolution?: boolean;
+  /** Optional working max long edge (px) to downsample oversized rasters before tracing while preserving original metadata. */
+  maxWorkingPx?: number;
   /** Skip low-res upscaling entirely and run strictly at 1:1 native resolution. */
   skipResampling?: boolean;
   /** Sharpening policy: 'off' (default), 'auto' (blur-gated), or 'force'. */
@@ -358,10 +239,6 @@ export interface VectorizeOptions {
   tileSizePx?: number;
   /** Overlap margin in native pixels between adjacent tiles (default 200). */
   tileOverlapPx?: number;
-  /** Enable deterministic region-level segmentation & specialist routing (default true in auto mode). */
-  regionalAnalysis?: boolean;
-  /** Force multi-specialist regional reconstruction merge even when only one specialist dominates. */
-  forceRegionalMerge?: boolean;
   /** Internal recursion guard when generating synchronized Dual-View SVGs. */
   _skipDualView?: boolean;
   /** Internal recursion guard for tile sub-runs. */
@@ -438,6 +315,7 @@ export interface CncPreprocessResult {
   sharpeningAmount?: number;
   polarityInverted?: boolean;
   sourceDiagnostic?: SourceQualityDiagnostic;
+  preprocessMs?: number;
 }
 
 export interface CncVectorResult {
@@ -484,5 +362,17 @@ export interface CncVectorResult {
   contourDocument?: VectorDocument | null;
   sourceDiagnostic?: SourceQualityDiagnostic;
   tilingSummary?: TilingSummary;
-  regionalAnalysis?: RegionalAnalysisSummary;
+  patternReport?: import('./patternReconstruction').PatternReconstructionReport;
+  fontMatches?: import('./textFontMatcher').TextFontMatchReport;
+  sourceKind?: 'raster' | 'svg_vector' | 'dxf_vector' | 'pdf_vector' | 'pdf_raster';
+  isVectorPassThrough?: boolean;
+  decompositionSummary?: import('./vectorDocument').DecompositionSummary;
+  textRegions?: import('./vectorDocument').TextRegionHook[];
+  stageTimingsMs?: {
+    preprocessMs: number;
+    detectModeMs: number;
+    traceMs: number;
+    postprocessMs: number;
+    totalVectorizeMs: number;
+  };
 }

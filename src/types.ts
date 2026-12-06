@@ -1,10 +1,10 @@
-import type { DualViewMode, DualViewPayload, RegionalAnalysisSummary, SymmetryMode } from './engine/types';
+import type { DualViewMode, DualViewPayload, SymmetryMode } from './engine/types';
 
 export type UnitsType = 'mm' | 'in';
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
 export type FeatureKind = 'outer_contour' | 'hole' | 'slot' | 'pocket' | 'bend' | 'cutout';
 export type WorkspaceMode = 'drafting' | 'batch' | 'projects';
-export type { DualViewMode, DualViewPayload, RegionalAnalysisSummary, SymmetryMode };
+export type { DualViewMode, DualViewPayload, SymmetryMode };
 
 export interface DetectedFeature {
   id: string;
@@ -164,7 +164,6 @@ export interface VectorTelemetry {
   elapsed_ms: number;
   svg_bytes: number;
   dxf_bytes: number;
-  regional_analysis?: RegionalAnalysisSummary;
   warnings: Array<{
     id: string;
     kind: string;
